@@ -1,0 +1,36 @@
+name: Bug report / Signaler un bug
+description: Something does not work as it should. / Quelque chose ne fonctionne pas comme prévu.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! English or French, as you prefer. / Merci ! En anglais ou en français, comme vous préférez.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Top left, under the title. / En haut à gauche, sous le titre.
+      placeholder: 4.1.1
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser / Navigateur
+      placeholder: Chrome 140, Firefox 145, Safari 19…
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? / Que s'est-il passé ?
+      description: What you did, what you expected, what you saw instead. / Ce que vous avez fait, ce que vous attendiez, ce que vous avez vu.
+    validations:
+      required: true
+  - type: textarea
+    id: link
+    attributes:
+      label: Simulation link and screenshots / Lien de la simulation et captures
+      description: |
+        Very helpful: the “Link” button copies a link that reopens your exact simulation (drive, settings, star). Paste it here, with screenshots if useful.
+        Très utile : le bouton « Lien » copie un lien qui rouvre exactement votre simulation (moteur, réglages, étoile). Collez-le ici, avec des captures si besoin.

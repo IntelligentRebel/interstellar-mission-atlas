@@ -1,0 +1,12 @@
+# Refuses a change that would leave the simulator blank: every inline script must be listed in the CSP of index.html.
+name: Check
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]
+jobs:
+  csp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/csp.py index.html

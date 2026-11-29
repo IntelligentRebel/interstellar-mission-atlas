@@ -1,0 +1,43 @@
+# Publishes a GitHub release for each version: when index.html or docs/releases/ changes on main and the version
+# (<meta name="application-version"> in index.html) has no release yet, it checks the CSP and creates the release
+# v<version> with interstellar-mission-atlas-<version>.html, the whole simulator in one file, ready to open by
+# double-click (local copies offer it when they find a newer version). Notes: docs/releases/<version>.md (English),
+# followed by docs/releases/<version>.fr.md in an « En français » block. An existing release only gets its notes updated.
+name: Release
+on:
+  push:
+    branches: [main]
+    paths: [index.html, 'docs/releases/**']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: CSP matches the inline scripts
+        run: python3 tools/csp.py index.html
+      - name: Version
+        id: v
+        run: echo "version=$(grep -oP '<meta name="application-version" content="\K[^"]+' index.html)" >> "$GITHUB_OUTPUT"
+      - name: Notes
+        run: |
+          V="${{ steps.v.outputs.version }}"
+          if [ -f "docs/releases/$V.md" ]; then cp "docs/releases/$V.md" /tmp/notes.md; else echo "Interstellar Mission Atlas $V." > /tmp/notes.md; fi
+          if [ -f "docs/releases/$V.fr.md" ]; then
+            printf '\n\n<details><summary>En français</summary>\n\n' >> /tmp/notes.md
+            cat "docs/releases/$V.fr.md" >> /tmp/notes.md
+            printf '\n\n</details>\n' >> /tmp/notes.md
+          fi
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${{ steps.v.outputs.version }}"
+          if gh release view "v$V" > /dev/null 2>&1; then
+            gh release edit "v$V" --notes-file /tmp/notes.md
+          else
+            cp index.html "interstellar-mission-atlas-$V.html"
+            gh release create "v$V" "interstellar-mission-atlas-$V.html" --title "Interstellar Mission Atlas $V" --notes-file /tmp/notes.md --target "$GITHUB_SHA" --latest
+          fi

@@ -1,0 +1,21 @@
+name: Idea / Idée
+description: A drive, a feature, a correction of a figure. / Un moteur, une fonction, une correction de chiffre.
+title: "[Idea] "
+labels: ["idea"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English or French, as you prefer. / En anglais ou en français, comme vous préférez.
+  - type: textarea
+    id: idea
+    attributes:
+      label: The idea / L'idée
+      description: What you would like, and why. / Ce que vous aimeriez, et pourquoi.
+    validations:
+      required: true
+  - type: textarea
+    id: source
+    attributes:
+      label: Source / Source
+      description: For a ship or a figure, the paper, book or episode it comes from. / Pour un vaisseau ou un chiffre, l'article, le livre ou l'épisode d'où il vient.
