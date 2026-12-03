@@ -19,9 +19,11 @@ and writes, in a data/ folder (next to the script, or the repository's data/ fol
 
 The archive can be slow in the weeks after a data release: the star query can take
 from a few minutes to an hour. Leave it running; it prints a dot every 30 seconds.
+If the archive answers "too many requests" (HTTP 429), the script waits and tries
+again by itself, for about an hour and a half, before giving up.
 Gaia data: ESA/Gaia/DPAC, CC BY-SA 3.0 IGO.
 """
-import csv, datetime, gzip, io, os, sys, time, urllib.error, urllib.parse, urllib.request
+import csv, datetime, gzip, io, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
 TAP = 'https://gea.esac.esa.int/tap-server/tap'
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -44,25 +46,37 @@ def say(*a):
     print(*a, flush=True)
 
 
-def http(url, data=None, timeout=300):
+def plain(html):
+    """Readable text of an HTML error page."""
+    text = re.sub(r'(?is)<(script|style).*?</\1>', ' ', html)
+    return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', text)).strip()[:700]
+
+
+def http(url, data=None, timeout=300, tries=14):
     body = urllib.parse.urlencode(data).encode() if data is not None else None
     req = urllib.request.Request(url, data=body, headers=UA)
-    for attempt in range(6):
+    for attempt in range(1, tries + 1):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
                 return (raw if raw[:2] != b'\x1f\x8b' else gzip.decompress(raw)), r.geturl()
         except urllib.error.HTTPError as e:
-            msg = e.read()[:600].decode('utf-8', 'replace')
-            if e.code in (500, 502, 503, 504) and attempt < 5:
-                say('  archive busy (HTTP %d), new try in %d s' % (e.code, 30 * (attempt + 1)))
-                time.sleep(30 * (attempt + 1))
+            msg = plain(e.read().decode('utf-8', 'replace'))
+            # 429 = too many requests (the archive is saturated after a release), 5xx = temporary failure.
+            if (e.code == 429 or e.code >= 500) and attempt < tries:
+                try:
+                    wait = int(e.headers.get('Retry-After') or 0)
+                except ValueError:
+                    wait = 0
+                wait = max(wait, min(600, 60 * attempt))
+                say('  archive busy (HTTP %d), try %d/%d in %d min %02d s' % (e.code, attempt + 1, tries, wait // 60, wait % 60))
+                time.sleep(wait)
                 continue
-            raise SystemExit('The Gaia archive refused the request (HTTP %d):\n%s' % (e.code, msg))
+            raise SystemExit('The Gaia archive refused the request (HTTP %d): %s' % (e.code, msg))
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            if attempt < 5:
-                say('  network problem (%s), new try in %d s' % (e, 30 * (attempt + 1)))
-                time.sleep(30 * (attempt + 1))
+            if attempt < tries:
+                say('  network problem (%s), new try in %d s' % (e, 30 * attempt))
+                time.sleep(30 * attempt)
                 continue
             raise SystemExit('Cannot reach the Gaia archive: %s' % e)
 
@@ -81,6 +95,7 @@ def run_async(query, label):
     start = time.time()
     while True:
         phase = http(job + '/phase', timeout=60)[0].decode().strip()
+        # (each poll is one light request; the archive tolerates one every 30 s)
         if phase == 'COMPLETED':
             break
         if phase in ('ERROR', 'ABORTED'):
