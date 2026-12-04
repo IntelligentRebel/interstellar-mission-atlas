@@ -54,7 +54,7 @@ def plain(html):
     """Readable text of an HTML error page."""
     html = re.sub(r'(?s)<!\[CDATA\[(.*?)\]\]>', r'\1', html)
     text = re.sub(r'(?is)<(script|style).*?</\1>', ' ', html)
-    return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', text)).strip()[:700]
+    return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', text)).strip()[-3000:]
 
 
 def http(url, data=None, timeout=300, tries=14):
@@ -124,9 +124,10 @@ def run_async(query, label):
             break
         if phase in ('ERROR', 'ABORTED'):
             err = plain(http(job + '/error', timeout=60)[0].decode('utf-8', 'replace'))
-            if 'execution time' in err.lower():
+            if re.search(r'execution time|timeout|time limit|cancel', err, re.I):
                 raise TooSlow(err)
-            raise SystemExit('%s: the archive stopped the query (%s): %s' % (label, phase, err))
+            # The archive repeats the whole query first: the reason is at the end.
+            raise SystemExit('%s: the archive stopped the query (%s): ...%s' % (label, phase, err[-500:]))
         if time.time() - start > 4 * 3600:
             raise SystemExit('%s: still running after 4 hours; try again later. Job: %s' % (label, job))
         print('.', end='', flush=True)
@@ -182,8 +183,9 @@ def main():
     planet_cols = columns('gaiadr4.gaia_exoplanet_candidates')
 
     # 2. Stars within 100 pc.
-    where = ('parallax_over_error >= %g' % MIN_PARALLAX_SNR) if 'parallax_over_error' in star_cols else ('parallax >= %g * parallax_error' % MIN_PARALLAX_SNR)
-    where += ' AND parallax >= %g' % MIN_PARALLAX
+    # Written as an expression on purpose: a condition on the indexed parallax_over_error column
+    # makes the archive scan hundreds of millions of rows; this way it walks the parallax index only.
+    where = 'parallax >= %g AND parallax >= %g * parallax_error' % (MIN_PARALLAX, MIN_PARALLAX_SNR)
     select = 'SELECT %s%s FROM gaiadr4.gaia_source WHERE %s' % (
         ', '.join(c for c, _ in keep), ', ref_epoch' if epoch_col else '', where)
     # Parallax bands of equal volume (about 20,000 stars each): the archive indexes parallax,
