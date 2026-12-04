@@ -17,18 +17,22 @@ and writes, in a data/ folder (next to the script, or the repository's data/ fol
   data/gaia-dr4-planets.csv.gz   the exoplanet candidates, all columns
   data/gaia-dr4-schema.txt       the columns found, for the record
 
+Options: --login   log in with a free ESA account (much longer query times)
+         --force   download the exoplanet candidates again
+
 The archive can be slow in the weeks after a data release: the star query can take
 from a few minutes to an hour. Leave it running; it prints a dot every 30 seconds.
 If the archive answers "too many requests" (HTTP 429), the script waits and tries
 again by itself, for about an hour and a half, before giving up.
 Gaia data: ESA/Gaia/DPAC, CC BY-SA 3.0 IGO.
 """
-import csv, datetime, gzip, io, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+import csv, datetime, getpass, gzip, http.cookiejar, io, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
 TAP = 'https://gea.esac.esa.int/tap-server/tap'
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Inside the repository (tools/), write to its data/ folder; anywhere else, to a data/ folder next to the script.
 OUT = os.path.join(os.path.dirname(HERE) if os.path.basename(HERE) == 'tools' else HERE, 'data')
+OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 UA = {'User-Agent': 'interstellar-mission-atlas-pack/1.0 (+https://github.com/IntelligentRebel/interstellar-mission-atlas)'}
 
 # Columns of the star pack, in order, with the number of decimals kept.
@@ -48,6 +52,7 @@ def say(*a):
 
 def plain(html):
     """Readable text of an HTML error page."""
+    html = re.sub(r'(?s)<!\[CDATA\[(.*?)\]\]>', r'\1', html)
     text = re.sub(r'(?is)<(script|style).*?</\1>', ' ', html)
     return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', text)).strip()[:700]
 
@@ -57,7 +62,7 @@ def http(url, data=None, timeout=300, tries=14):
     req = urllib.request.Request(url, data=body, headers=UA)
     for attempt in range(1, tries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with OPENER.open(req, timeout=timeout) as r:
                 raw = r.read()
                 return (raw if raw[:2] != b'\x1f\x8b' else gzip.decompress(raw)), r.geturl()
         except urllib.error.HTTPError as e:
@@ -86,6 +91,22 @@ def sync(query):
     return list(csv.reader(io.StringIO(raw.decode('utf-8'))))
 
 
+class TooSlow(Exception):
+    """The archive's time limit per query was reached (60 s for anonymous users when busy)."""
+
+
+def login():
+    """Optional: a free ESA Cosmos account gives much longer query times. Nothing is stored."""
+    say('Gaia archive login (free account: https://www.cosmos.esa.int/web/gaia-users/register)')
+    user = input('  user name: ').strip()
+    pwd = getpass.getpass('  password (not shown): ')
+    try:
+        http(TAP + '/login', {'username': user, 'password': pwd}, timeout=60, tries=3)
+    except SystemExit as e:
+        raise SystemExit('Login refused: %s' % e)
+    say('  logged in')
+
+
 MAXREC = 2000000  # ask for every row: the archive's default cap is 50,000
 
 
@@ -102,8 +123,10 @@ def run_async(query, label):
         if phase == 'COMPLETED':
             break
         if phase in ('ERROR', 'ABORTED'):
-            err = http(job + '/error', timeout=60)[0].decode('utf-8', 'replace')[:1500]
-            raise SystemExit('%s: the archive stopped the query (%s):\n%s' % (label, phase, err))
+            err = plain(http(job + '/error', timeout=60)[0].decode('utf-8', 'replace'))
+            if 'execution time' in err.lower():
+                raise TooSlow(err)
+            raise SystemExit('%s: the archive stopped the query (%s): %s' % (label, phase, err))
         if time.time() - start > 4 * 3600:
             raise SystemExit('%s: still running after 4 hours; try again later. Job: %s' % (label, job))
         print('.', end='', flush=True)
@@ -137,6 +160,8 @@ def rounded(value, decimals):
 
 def main():
     os.makedirs(OUT, exist_ok=True)
+    if '--login' in sys.argv:
+        login()
     today = datetime.date.today().isoformat()
     say('Gaia DR4 pack for Interstellar Mission Atlas -> ' + OUT)
 
@@ -148,32 +173,46 @@ def main():
     if missing:
         raise SystemExit('gaiadr4.gaia_source lacks required columns: ' + ', '.join(sorted(missing)))
     keep = [(c, d) for c, d in STAR_COLUMNS if c in star_cols]
+    try:
+        idx = [r[0].strip().lower() for r in sync("SELECT column_name FROM tap_schema.columns WHERE table_name = 'gaiadr4.gaia_source' AND indexed = 1")[1:] if r]
+        say('Indexed columns of gaia_source: ' + (', '.join(idx) or 'none listed'))
+    except SystemExit:
+        idx = []
     epoch_col = 'ref_epoch' in star_cols
     planet_cols = columns('gaiadr4.gaia_exoplanet_candidates')
 
     # 2. Stars within 100 pc.
-    where = 'parallax >= %g AND parallax >= %g * parallax_error' % (MIN_PARALLAX, MIN_PARALLAX_SNR)
+    where = ('parallax_over_error >= %g' % MIN_PARALLAX_SNR) if 'parallax_over_error' in star_cols else ('parallax >= %g * parallax_error' % MIN_PARALLAX_SNR)
+    where += ' AND parallax >= %g' % MIN_PARALLAX
     select = 'SELECT %s%s FROM gaiadr4.gaia_source WHERE %s' % (
         ', '.join(c for c, _ in keep), ', ref_epoch' if epoch_col else '', where)
-    # Small slices of right ascension: each answer stays far below the archive's row cap and
-    # downloads quickly, so a dropped connection only costs one slice. A slice that still
-    # looks capped is cut in two.
-    todo = [(a, a + 15.0) for a in range(0, 360, 15)]
+    # Parallax bands of equal volume (about 20,000 stars each): the archive indexes parallax,
+    # so each band is a quick look-up instead of a scan of 2 billion rows. A band that takes too
+    # long, or whose answer looks capped, is cut in two.
+    n = 16
+    edges = [MIN_PARALLAX * (n / k) ** (1 / 3) for k in range(n, 0, -1)] + [1e6]
+    todo = list(zip(edges[:-1], edges[1:]))
     head, rows, done = None, [], 0
     while todo:
         lo, hi = todo.pop(0)
-        part = run_async('%s AND ra >= %g AND ra < %g' % (select, lo, hi), 'Stars, RA %g-%g deg' % (lo, hi))
-        if capped(len(part) - 1) and hi - lo > 0.2:
-            say('  %d rows looks like a cap: splitting this slice' % (len(part) - 1))
-            mid = (lo + hi) / 2
+        label = 'Stars, parallax %.2f-%s mas' % (lo, '%.2f' % hi if hi < 1e6 else 'max')
+        try:
+            part = run_async('%s AND parallax >= %.6f AND parallax < %.6f' % (select, lo, hi), label)
+        except TooSlow:
+            part = None
+        if part is None or capped(len(part) - 1):
+            top = hi if hi < 1e6 else max(lo * 4, 2000)
+            if top - lo < 0.002:
+                raise SystemExit('A tiny parallax band is still too slow for the archive. Try later, or run with --login '
+                                 '(free ESA account, much longer query times). Nothing written.')
+            mid = (lo * top) ** 0.5 if top / lo > 1.5 else (lo + top) / 2
+            say('  %s: splitting this band' % ('too slow' if part is None else '%d rows looks like a cap' % (len(part) - 1)))
             todo[:0] = [(lo, mid), (mid, hi)]
             continue
-        if capped(len(part) - 1):
-            raise SystemExit('A 0.2-degree slice still hits the row cap: the archive limit changed. Nothing written.')
         head = head or [h.strip().lower() for h in part[0]]
         rows.extend(part[1:])
-        done += hi - lo
-        say('  %d stars so far, %.0f%% of the sky' % (len(rows), done / 3.6))
+        done += 1
+        say('  %d stars so far' % len(rows))
     rows.insert(0, head)
     head = [h.strip().lower() for h in rows[0]]
     ix = [head.index(c) for c, _ in keep]
