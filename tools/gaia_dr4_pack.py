@@ -86,9 +86,12 @@ def sync(query):
     return list(csv.reader(io.StringIO(raw.decode('utf-8'))))
 
 
+MAXREC = 2000000  # ask for every row: the archive's default cap is 50,000
+
+
 def run_async(query, label):
     say('%s: query sent to the Gaia archive' % label)
-    _, job = http(TAP + '/async', {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'PHASE': 'RUN', 'QUERY': query})
+    _, job = http(TAP + '/async', {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'PHASE': 'RUN', 'MAXREC': str(MAXREC), 'QUERY': query})
     job = job.rstrip('/')
     if '/async/' not in job:
         raise SystemExit('Unexpected answer from the archive (no job address): ' + job)
@@ -107,7 +110,14 @@ def run_async(query, label):
         time.sleep(30)
     say('\n%s: done in %d min, downloading' % (label, (time.time() - start) // 60))
     raw, _ = http(job + '/results/result', timeout=1800)
-    return list(csv.reader(io.StringIO(raw.decode('utf-8'))))
+    rows = list(csv.reader(io.StringIO(raw.decode('utf-8'))))
+    say('%s: %d rows' % (label, len(rows) - 1))
+    return rows
+
+
+def capped(n):
+    # The archive silently stops at its row limit (50,000 by default): a round count means "maybe more".
+    return n >= 20000 and n % 10000 == 0
 
 
 def columns(table):
@@ -143,9 +153,28 @@ def main():
 
     # 2. Stars within 100 pc.
     where = 'parallax >= %g AND parallax >= %g * parallax_error' % (MIN_PARALLAX, MIN_PARALLAX_SNR)
-    query = 'SELECT %s%s FROM gaiadr4.gaia_source WHERE %s' % (
+    select = 'SELECT %s%s FROM gaiadr4.gaia_source WHERE %s' % (
         ', '.join(c for c, _ in keep), ', ref_epoch' if epoch_col else '', where)
-    rows = run_async(query, 'Stars')
+    # Small slices of right ascension: each answer stays far below the archive's row cap and
+    # downloads quickly, so a dropped connection only costs one slice. A slice that still
+    # looks capped is cut in two.
+    todo = [(a, a + 15.0) for a in range(0, 360, 15)]
+    head, rows, done = None, [], 0
+    while todo:
+        lo, hi = todo.pop(0)
+        part = run_async('%s AND ra >= %g AND ra < %g' % (select, lo, hi), 'Stars, RA %g-%g deg' % (lo, hi))
+        if capped(len(part) - 1) and hi - lo > 0.2:
+            say('  %d rows looks like a cap: splitting this slice' % (len(part) - 1))
+            mid = (lo + hi) / 2
+            todo[:0] = [(lo, mid), (mid, hi)]
+            continue
+        if capped(len(part) - 1):
+            raise SystemExit('A 0.2-degree slice still hits the row cap: the archive limit changed. Nothing written.')
+        head = head or [h.strip().lower() for h in part[0]]
+        rows.extend(part[1:])
+        done += hi - lo
+        say('  %d stars so far, %.0f%% of the sky' % (len(rows), done / 3.6))
+    rows.insert(0, head)
     head = [h.strip().lower() for h in rows[0]]
     ix = [head.index(c) for c, _ in keep]
     epochs = {}
@@ -172,14 +201,18 @@ def main():
         say('  note: several reference epochs found: %s' % epochs)
 
     # 3. Exoplanet candidates, all columns, with the host's position.
-    if planet_cols:
+    ppath = os.path.join(OUT, 'gaia-dr4-planets.csv.gz')
+    if os.path.exists(ppath) and '--force' not in sys.argv:
+        say('Exoplanet candidates: %s already there, kept (add --force to download again).' % ppath)
+    elif planet_cols:
         host = 'source_id' in planet_cols
         query = ('SELECT c.*, g.ra AS host_ra, g.dec AS host_dec, g.parallax AS host_parallax, '
                  'g.phot_g_mean_mag AS host_g FROM gaiadr4.gaia_exoplanet_candidates AS c '
                  'LEFT JOIN gaiadr4.gaia_source AS g ON g.source_id = c.source_id') if host else \
             'SELECT * FROM gaiadr4.gaia_exoplanet_candidates'
         prow = run_async(query, 'Exoplanet candidates')
-        ppath = os.path.join(OUT, 'gaia-dr4-planets.csv.gz')
+        if capped(len(prow) - 1):
+            say('  warning: %d rows looks like a cap' % (len(prow) - 1))
         with gzip.open(ppath, 'wt', encoding='utf-8', newline='', compresslevel=9) as f:
             f.write('# Gaia DR4 exoplanet candidates (gaiadr4.gaia_exoplanet_candidates). ESA/Gaia/DPAC, CC BY-SA 3.0 IGO. built=%s\n' % today)
             csv.writer(f, lineterminator='\n').writerows(prow)
